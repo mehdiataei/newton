@@ -3,7 +3,7 @@
 
 """Feed Newton's contact witnesses to MuJoCo Warp and apply its reaction to the predicted robot.
 
-The free body has a MuJoCo free joint centered at its COM. A robot link appears only as a moving
+Each MuJoCo free joint uses its object's principal frame at the COM. A robot link appears as a moving
 contact surface. The secant between incoming and predicted witnesses gives its point velocity.
 The reaction is applied to the predicted robot with a centroidal momentum correction and
 one independent velocity response per moving joint on the path from a contact to the base.
@@ -11,17 +11,19 @@ one independent velocity response per moving joint on the path from a contact to
 
 from __future__ import annotations
 
+from functools import cache
+
 import warp as wp
 
 from ...core.types import vec5
 from ...geometry import GeoType
+from ...geometry.support_function import GenericShapeData, SupportMapDataProvider, pack_mesh_ptr, support_map
 from ...sim import JointType
 from ...sim.articulation import com_twist_to_point_velocity
-from ..mujoco.kernels import make_frame, write_contact
+from ..mujoco.kernels import _import_contact_force_fn, make_frame, quat_wxyz_to_xyzw, write_contact
 
 # With solref = (2*dt, 1), a constant impedance gives damping 1 / (dt * impedance).
 _IMPEDANCE = wp.constant(0.99)
-_CONSTRAINT = wp.constant(1)  # mjw.ContactType.CONSTRAINT
 _CANDIDATE = wp.constant(1)
 _IMPACT = wp.constant(2)
 
@@ -71,25 +73,29 @@ class Scene:
     shape_body: wp.array[int]
     shape_margin: wp.array[float]
     shape_material_mu: wp.array[float]
-    shape_source_ptr: wp.array[wp.uint64]
+    shape_source_ptr: wp.array[wp.handle]
     shape_scale: wp.array[wp.vec3]
     shape_transform: wp.array[wp.transform]
     shape_type: wp.array[int]
     robot_bodies: wp.array2d[int]
     robot_joint: wp.array[int]
     joint_articulation: wp.array[int]
-    free_joint: wp.array[int]
-    free_world: wp.array[int]
+    free_joint: wp.array2d[int]
+    free_body: wp.array2d[int]
+    object_iquat: wp.array2d[wp.quat]  # Principal axes in body coordinates (MuJoCo wxyz).
+    object_id: wp.array[int]
 
 
 @wp.struct
 class Rows:
+    constraint_type: int
     count: wp.array[int]
     dist: wp.array[float]
     pos: wp.array[wp.vec3]
     frame: wp.array[wp.mat33]
     includemargin: wp.array[float]
     friction: wp.array[vec5]
+    adhesion: wp.array[float]
     solref: wp.array[wp.vec2]
     solreffriction: wp.array[wp.vec2]
     solimp: wp.array[vec5]
@@ -98,6 +104,15 @@ class Rows:
     efc_address: wp.array2d[int]
     worldid: wp.array[int]
     type: wp.array[int]
+
+
+@wp.struct
+class ContactSide:
+    body: int
+    shape: int
+    geom: int  # MuJoCo geom ID. Zero for static shapes and predicted links.
+    point: wp.vec3
+    margin: float
 
 
 @wp.struct
@@ -117,35 +132,28 @@ class Witness:
     shape: int
     point: wp.vec3
     normal: wp.vec3
-    fixed: wp.vec3
+    other_point: wp.vec3
     margin: float
-    free_margin: float
-    moving: bool
+    other_margin: float
+    other: int
     previous: int
+    distance: float
 
 
 @wp.struct
 class Exchange:
     # Per-world robot response and accumulated impulses, reused across all contacts.
     hit: wp.array[int]
-    link_contacts: wp.array[int]
+    pair_counts: wp.array2d[int]
     robots: wp.array[Composite]
     modes: wp.array[JointMode]
-    rates: wp.array[float]
+    joint_delta_qd: wp.array[float]
     impulse: wp.array2d[wp.vec3]
     changed: wp.array[bool]
     # Witnesses use Newton's slot IDs. Only the free-body contacts also get MuJoCo slots.
     heads: wp.array2d[int]
     witnesses: wp.array[Witness]
     sources: wp.array[Source]
-
-
-@wp.func
-def _rotation(vector: wp.vec3):
-    angle = wp.length(vector)
-    if angle < 1.0e-7:
-        return wp.quat(0.5 * vector, 1.0)
-    return wp.quat_from_axis_angle(vector / angle, angle)
 
 
 @wp.func
@@ -220,29 +228,21 @@ def _support_error(scene: Scene, shape: int, contact: wp.vec3, point: wp.transfo
     """Distance from the transported contact point to the shape's support plane along n."""
     local = scene.shape_transform[shape]
     axis = wp.transform_vector(wp.transform_inverse(point * local), n)
-    scale = scene.shape_scale[shape]
     kind = scene.shape_type[shape]
-    projected = wp.dot(wp.transform_point(wp.transform_inverse(local), contact), axis)
-    support = projected
-    if kind == GeoType.SPHERE:
-        support = scale[0]
-    if kind == GeoType.BOX:
-        support = wp.dot(wp.abs(axis), scale)
-    if kind == GeoType.CAPSULE:
-        support = scale[0] + wp.abs(axis[2]) * scale[1]
-    if kind == GeoType.ELLIPSOID:
-        support = wp.length(wp.cw_mul(axis, scale))
-    if kind == GeoType.CYLINDER:
-        support = scale[0] * wp.length(wp.vec2(axis[0], axis[1])) + wp.abs(axis[2]) * scale[1]
+    if kind == GeoType.MESH or kind == GeoType.HFIELD or kind == GeoType.GAUSSIAN:
+        # A local contact on a non-convex shape cannot use the support of the entire shape.
+        return 0.0
+    geom = GenericShapeData()
+    geom.shape_type = kind
+    geom.scale = scene.shape_scale[shape]
     if kind == GeoType.CONVEX_MESH:
-        mesh = wp.mesh_get(scene.shape_source_ptr[shape])
-        u = wp.cw_mul(axis, scale)
-        for k in range(mesh.points.shape[0]):
-            support = wp.max(support, wp.dot(mesh.points[k], u))
+        geom.auxiliary = pack_mesh_ptr(scene.shape_source_ptr[shape])
+    support = support_map(geom, axis, SupportMapDataProvider())
+    point_local = wp.transform_point(wp.transform_inverse(local), contact)
     # Newton may give the medial point of a rounded shape. Its contact offset already
     # includes the effective radius, in addition to the authored material margin.
     radius = offset - scene.shape_margin[shape]
-    return wp.max(0.0, support - projected - radius)
+    return wp.max(0.0, wp.dot(axis, support - point_local) - radius)
 
 
 @wp.func
@@ -289,58 +289,70 @@ def _mode(
 
 
 @wp.func
-def _append(exchange: Exchange, w: int, i: int, row: Witness):
-    # One linked list per lane handles arbitrary contact counts without a per-world cap.
-    lane = i % exchange.heads.shape[1]
-    row.previous = wp.atomic_exch(exchange.heads, w, lane, i)
-    exchange.witnesses[i] = row
+def _contact_side(scene: Scene, shape: int, point: wp.vec3, margin: float):
+    body = scene.shape_body[shape]
+    geom = int(0)
+    if body >= 0:
+        geom = scene.object_id[body]
+    return ContactSide(body, shape, geom, point, margin)
 
 
 @wp.func
-def _gap(scene: Scene, row: Witness, free: wp.transform, q: wp.array[wp.transform]):
+def _add_witness(exchange: Exchange, w: int, i: int, link: ContactSide, other: ContactSide, normal: wp.vec3):
+    # One linked list per lane handles arbitrary contact counts without a per-world cap.
+    lane = i % exchange.heads.shape[1]
+    previous = wp.atomic_exch(exchange.heads, w, lane, i)
+    exchange.witnesses[i] = Witness(
+        link.body, link.shape, link.point, normal, other.point, link.margin, other.margin, other.body, previous, 0.0
+    )
+
+
+@wp.func
+def _gap(scene: Scene, row: Witness, q: wp.array[wp.transform]):
     n = row.normal
-    p = row.fixed
-    if row.moving:
+    p = row.other_point
+    if row.other >= 0:
+        free = q[row.other]
         n = wp.transform_vector(free, n)
         p = wp.transform_point(free, p)
     pose = q[row.link]
     r = wp.transform_point(pose, row.point)
     err = _support_error(scene, row.shape, row.point, pose, n, row.margin)
-    return n, wp.dot(n, p - r) - row.margin - row.free_margin - err
+    return n, wp.dot(n, p - r) - row.margin - row.other_margin - err
 
 
 @wp.kernel(enable_backward=False)
-def load_free(
+def load_free_bodies(
     scene: Scene,
     poses: wp.array[wp.transform],
     velocities: wp.array[wp.spatial_vector],
+    body_f: wp.array[wp.spatial_vector],
     qpos: wp.array2d[float],
     qvel: wp.array2d[float],
+    xfrc_applied: wp.array2d[wp.spatial_vector],
 ):
-    """Map Newton link pose and world twist to a COM pose and a body-frame angular velocity."""
-    w = wp.tid()
-    body = scene.joint_child[scene.free_joint[w]]
+    """Map Newton poses and twists to COM positions and rotations and spins in the principal frame."""
+    w, slot = wp.tid()
+    body = scene.free_body[w, slot]
     com = wp.transform_point(poses[body], scene.body_com[body])
-    rot = wp.transform_get_rotation(poses[body])
+    rot = wp.normalize(wp.transform_get_rotation(poses[body]) * quat_wxyz_to_xyzw(scene.object_iquat[w, slot]))
     v = wp.spatial_top(velocities[body])
     omega = wp.quat_rotate_inv(rot, wp.spatial_bottom(velocities[body]))
+    a, b = 7 * slot, 6 * slot
     for k in range(3):
-        qpos[w, k] = com[k]
-        qpos[w, k + 4] = rot[k]
-        qvel[w, k] = v[k]
-        qvel[w, k + 3] = omega[k]
-    qpos[w, 3] = rot[3]
-
-
-@wp.func
-def _current_pose(qpos: wp.array2d[float], w: int):
-    return wp.transform(
-        wp.vec3(qpos[w, 0], qpos[w, 1], qpos[w, 2]), wp.quat(qpos[w, 4], qpos[w, 5], qpos[w, 6], qpos[w, 3])
-    )
+        qpos[w, a + k] = com[k]
+        qpos[w, a + k + 4] = rot[k]
+        qvel[w, b + k] = v[k]
+        qvel[w, b + k + 3] = omega[k]
+    qpos[w, a + 3] = rot[3]
+    if body_f:
+        xfrc_applied[w, slot + 1] = body_f[body]
+    else:
+        xfrc_applied[w, slot + 1] = wp.spatial_vector()
 
 
 @wp.kernel(enable_backward=False)
-def pack(
+def pack_contacts(
     scene: Scene,
     exchange: Exchange,
     count: wp.array[int],
@@ -358,84 +370,72 @@ def pack(
     c: Rows,
     contact_f: wp.array[wp.spatial_vector],
 ):
-    """Orient each admitted row toward the free body. Keep static robot supports for the final gap check."""
+    """Route real body pairs to MuJoCo and represent predicted links as moving surfaces."""
     i = wp.tid()
     if i >= count[0]:
         return
     s, t = shape0[i], shape1[i]
     if s < 0 or t < 0:
         return
-    a, b = scene.shape_body[s], scene.shape_body[t]
-    wa, wb = int(-1), int(-1)
-    if a >= 0:
-        wa = scene.free_world[a]
-    if b >= 0:
-        wb = scene.free_world[b]
-    w = wp.max(wa, wb)
-    if w < 0:
-        robot = wp.max(a, b)
-        if robot >= 0 and wp.min(a, b) < 0:
-            floor = wp.where(a < 0, s, t)
-            if scene.shape_type[floor] == GeoType.PLANE:
-                info = Witness(
-                    robot,
-                    wp.where(a < 0, t, s),
-                    wp.where(a < 0, point1[i], point0[i]),
-                    wp.where(a < 0, -normal[i], normal[i]),
-                    wp.where(a < 0, point0[i], point1[i]),
-                    wp.where(a < 0, margin1[i], margin0[i]),
-                    wp.where(a < 0, margin0[i], margin1[i]),
-                    False,
-                    -1,
-                )
-                _append(exchange, wp.max(0, scene.body_world[robot]), i, info)
-        return
-    if contact_f:
-        contact_f[i] = wp.spatial_vector()
-    body = wp.where(wa >= 0, a, b)
-    link = wp.where(wa >= 0, b, a)
-    pb = wp.where(wa >= 0, point0[i], point1[i])
-    po = wp.where(wa >= 0, point1[i], point0[i])
-    mb = wp.where(wa >= 0, margin0[i], margin1[i])
-    mo = wp.where(wa >= 0, margin1[i], margin0[i])
-    sign = wp.where(wa >= 0, 1.0, -1.0)
+    a = _contact_side(scene, s, point0[i], margin0[i])
+    b = _contact_side(scene, t, point1[i], margin1[i])
+    if a.geom == 0 and b.geom == 0 and (a.body < 0) == (b.body < 0):
+        return  # Robot self-contact or a pair of static shapes.
+
+    # B is a free body, or static geometry supporting the predicted link A.
+    flip = a.geom != 0 or (b.geom == 0 and a.body < 0)
+    if flip:
+        a, b = b, a
+    sign = wp.where(flip, 1.0, -1.0)
     n = -sign * normal[i]
-    p = wp.transform_point(old[body], pb) - mb * n
-    x = po + mo * n
-    if link >= 0:
+    if b.body < 0:
+        _add_witness(exchange, wp.max(0, scene.body_world[a.body]), i, a, b, n)
+        return
+    w = wp.max(0, scene.body_world[b.body])
+    link = int(-1)
+    if a.geom == 0 and a.body >= 0:
+        link = a.body
         wp.atomic_max(exchange.hit, w, _CANDIDATE)
-        shape = wp.where(wa >= 0, t, s)
-        info = Witness(link, shape, po, wp.transform_vector(wp.transform_inverse(old[body]), n), pb, mo, mb, True, -1)
-        _append(exchange, w, i, info)
-        x = wp.transform_point(old[link], po) + mo * n
+        local_normal = wp.transform_vector(wp.transform_inverse(old[b.body]), n)
+        _add_witness(exchange, w, i, a, b, local_normal)
+
+    x = a.point
+    if a.body >= 0:
+        x = wp.transform_point(old[a.body], x)
+    x += a.margin * n
+    p = wp.transform_point(old[b.body], b.point) - b.margin * n
     gap = wp.dot(n, p - x)
+    point = 0.5 * (p + x)
     arm = wp.vec3()
     if contact_f:
-        arm = point0[i]
-        if a >= 0:
-            arm = wp.transform_vector(old[a], point0[i] - scene.body_com[a])
-        arm += margin0[i] * normal[i]
+        contact_f[i] = wp.spatial_vector()
+        arm = point
+        first = scene.shape_body[s]
+        if first >= 0:
+            arm -= wp.transform_point(old[first], scene.body_com[first])
     mu = wp.max(scene.shape_material_mu[s], scene.shape_material_mu[t])
     frame = make_frame(n)
-    point = 0.5 * (p + x)
-    # Choose the row count before prediction finishes. Allow friction on landing, but
-    # avoid tangential constraints across gaps that the incoming motion cannot close.
+    # Choose the row count before prediction finishes. Relative gravity cancels for
+    # two free bodies, while a moving link's velocity is supplied after prediction.
     free_velocity = wp.vec3()
     touching = gap <= 0.0
     if not touching:
-        v = com_twist_to_point_velocity(twist[body], old[body], scene.body_com[body], point)
+        v = com_twist_to_point_velocity(twist[b.body], old[b.body], scene.body_com[b.body], point)
+        acceleration = gravity[w]
+        if a.geom != 0:
+            v -= com_twist_to_point_velocity(twist[a.body], old[a.body], scene.body_com[a.body], point)
+            acceleration = wp.vec3()
         # This target gives the unconstrained acceleration under MuJoCo's damping law.
-        free_velocity = frame * (v + (_IMPEDANCE * dt) * gravity[w])
-        v += dt * gravity[w]
+        free_velocity = frame * (v + (_IMPEDANCE * dt) * acceleration)
         if link >= 0:
             v -= com_twist_to_point_velocity(twist[link], old[link], scene.body_com[link], x)
-        touching = gap + dt * wp.dot(n, v) <= 0.0
+        touching = gap + dt * wp.dot(n, v + dt * acceleration) <= 0.0
     dim = wp.where(touching and mu > 0.0, 3, 1)
     k = wp.atomic_add(c.count, 0, 1)
     if k >= exchange.sources.shape[0]:
         return
     if link >= 0:
-        wp.atomic_add(exchange.link_contacts, link, 1)
+        wp.atomic_add(exchange.pair_counts, link, b.geom - 1, 1)
     write_contact(
         wp.min(gap, -1.0e-8),
         point,
@@ -446,7 +446,7 @@ def pack(
         wp.vec2(2.0 * dt, 1.0),
         wp.vec2(),
         vec5(_IMPEDANCE, _IMPEDANCE, 0.001, 0.5, 2.0),
-        wp.vec2i(0, 1),
+        wp.vec2i(a.geom, b.geom),
         w,
         k,
         c.dist,
@@ -462,12 +462,12 @@ def pack(
         c.efc_address,
         c.worldid,
     )
-    c.type[k] = _CONSTRAINT
+    c.type[k] = c.constraint_type
     exchange.sources[k] = Source(i, link, sign, gap, x, free_velocity, arm)
 
 
 @wp.kernel(enable_backward=False)
-def response(
+def compute_response(
     scene: Scene,
     exchange: Exchange,
     q: wp.array[wp.transform],
@@ -482,9 +482,12 @@ def response(
     for local in range(lane, scene.robot_bodies.shape[1], wp.block_dim()):
         if local > 0 and scene.offset[local + 1] > scene.offset[local]:
             j = root + local
+            exchange.joint_delta_qd[j] = 0.0
             exchange.modes[j] = _mode(scene, w, j, q, robot.center, robot.inverse_mass, robot.inverse_inertia, dt)
     if lane == 0:
         exchange.robots[w] = robot
+        exchange.impulse[w, 0] = wp.vec3()
+        exchange.impulse[w, 1] = wp.vec3()
 
 
 @wp.func
@@ -506,7 +509,7 @@ def _mobility(scene: Scene, modes: wp.array[JointMode], robot: Composite, link: 
 
 
 @wp.kernel(enable_backward=False)
-def targets(
+def set_contact_targets(
     c: Rows,
     q: wp.array[wp.transform],
     dt: float,
@@ -555,9 +558,9 @@ def targets(
         robot = exchange.robots[w]
         arm = c.pos[k] - robot.center
         diagonal = _mobility(scene, exchange.modes, robot, row.link, arm, c.frame[k][0])
-        # A manifold shares one moving link. Split its effective mass equally between
-        # the samples, so duplicating a witness cannot multiply the link's inertia.
-        diagonal *= float(exchange.link_contacts[row.link])
+        # Split effective mass across samples of the same link-object pair. Speculative
+        # contacts with a nearby object must not weaken this object's response.
+        diagonal *= float(exchange.pair_counts[row.link, c.geom[k][1] - 1])
     nrows = c.dim[k]
     if nrows == 3 and scene.pyramidal:
         nrows = 4
@@ -580,42 +583,54 @@ def targets(
                 aref[w, index] += speed / (dt * _IMPEDANCE)
 
 
-@wp.kernel(enable_backward=False)
-def reaction(
-    c: Rows,
-    force: wp.array[wp.spatial_vector],
-    scene: Scene,
-    exchange: Exchange,
-    dt: float,
-    contact_f: wp.array[wp.spatial_vector],
-):
-    k = wp.tid()
-    if k >= c.count[0]:
-        return
-    w = c.worldid[k]
-    row = exchange.sources[k]
-    f = wp.spatial_top(force[k])
-    if contact_f:
-        f0 = row.sign * f
-        contact_f[row.slot] = wp.spatial_vector(f0, wp.cross(row.arm, f0))
-    if row.link < 0 or wp.length_sq(f) == 0.0:
-        return
-    # Opposing forces on different links can cancel at the base but still move the joints.
-    wp.atomic_max(exchange.hit, w, _IMPACT)
-    j = -dt * f
-    arm = c.pos[k] - exchange.robots[w].center
-    idx = scene.ancestor[row.link]
-    while idx >= 0:
-        mode = exchange.modes[idx]
-        v = mode.scale * wp.dot(_jacobian(mode, arm), j)
-        wp.atomic_add(exchange.rates, idx, v)
-        idx = mode.parent
-    wp.atomic_add(exchange.impulse, w, 0, j)
-    wp.atomic_add(exchange.impulse, w, 1, wp.cross(arm, j))
+@cache
+def create_accumulate_impulses_kernel():
+    """Defer the optional MuJoCo Warp import until the first workspace is bound."""
+    contact_force = _import_contact_force_fn()
+
+    @wp.kernel(enable_backward=False)
+    def accumulate_impulses(
+        c: Rows,
+        cone: int,
+        force: wp.array2d[float],
+        scene: Scene,
+        exchange: Exchange,
+        dt: float,
+        contact_f: wp.array[wp.spatial_vector],
+    ):
+        k = wp.tid()
+        if k >= c.count[0]:
+            return
+        w = c.worldid[k]
+        row = exchange.sources[k]
+        if row.link < 0 and not contact_f:
+            return
+        # Decode only rows needed for a reaction or a requested force observable.
+        wrench = contact_force(cone, c.frame, c.friction, c.dim, c.efc_address, c.adhesion, force, c.count, w, k, True)
+        f = wp.spatial_top(wrench)
+        if contact_f:
+            f0 = row.sign * f
+            contact_f[row.slot] = wp.spatial_vector(f0, wp.cross(row.arm, f0))
+        if row.link < 0 or wp.length_sq(f) == 0.0:
+            return
+        # Opposing forces on different links can cancel at the base but still move the joints.
+        wp.atomic_max(exchange.hit, w, _IMPACT)
+        j = -dt * f
+        arm = c.pos[k] - exchange.robots[w].center
+        idx = scene.ancestor[row.link]
+        while idx >= 0:
+            mode = exchange.modes[idx]
+            v = mode.scale * wp.dot(_jacobian(mode, arm), j)
+            wp.atomic_add(exchange.joint_delta_qd, idx, v)
+            idx = mode.parent
+        wp.atomic_add(exchange.impulse, w, 0, j)
+        wp.atomic_add(exchange.impulse, w, 1, wp.cross(arm, j))
+
+    return accumulate_impulses
 
 
 @wp.kernel(enable_backward=False)
-def transfer(
+def apply_impulses(
     scene: Scene,
     exchange: Exchange,
     q: wp.array[wp.transform],
@@ -626,20 +641,24 @@ def transfer(
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
 ):
-    """Copy the integrated free joint verbatim, then correct the robot at the struck joints and base."""
+    """Copy the integrated free joints and correct the struck joints and base."""
     w, lane = wp.tid()
     root = scene.robot_joint[w]
+    for slot in range(lane, scene.free_joint.shape[1], wp.block_dim()):
+        joint = scene.free_joint[w, slot]
+        body = scene.free_body[w, slot]
+        a, b = 7 * slot, 6 * slot
+        com = wp.vec3(qpos[w, a], qpos[w, a + 1], qpos[w, a + 2])
+        inertial_rot = wp.quat(qpos[w, a + 4], qpos[w, a + 5], qpos[w, a + 6], qpos[w, a + 3])
+        rot = wp.normalize(inertial_rot * wp.quat_inverse(quat_wxyz_to_xyzw(scene.object_iquat[w, slot])))
+        pose = wp.transform(com - wp.quat_rotate(rot, scene.body_com[body]), rot)
+        linear = wp.vec3(qvel[w, b], qvel[w, b + 1], qvel[w, b + 2])
+        angular = wp.quat_rotate(inertial_rot, wp.vec3(qvel[w, b + 3], qvel[w, b + 4], qvel[w, b + 5]))
+        _write_root(scene, joint, pose, linear, angular, joint_q, joint_qd)
+    impacted = exchange.hit[w] == _IMPACT
     if lane == 0:
-        joint = scene.free_joint[w]
-        body = scene.joint_child[joint]
-        pose = _current_pose(qpos, w)
-        rot = wp.transform_get_rotation(pose)
-        result = wp.transform(wp.transform_point(pose, -scene.body_com[body]), rot)
-        linear = wp.vec3(qvel[w, 0], qvel[w, 1], qvel[w, 2])
-        angular = wp.quat_rotate(rot, wp.vec3(qvel[w, 3], qvel[w, 4], qvel[w, 5]))
-        _write_root(scene, joint, result, linear, angular, joint_q, joint_qd)
-        exchange.changed[scene.joint_articulation[root]] = False
-    if exchange.hit[w] < _IMPACT:
+        exchange.changed[scene.joint_articulation[root]] = impacted
+    if not impacted:
         return
     robot = exchange.robots[w]
     recoil = wp.spatial_vector()
@@ -647,7 +666,7 @@ def transfer(
         j = root + local
         mode = exchange.modes[j]
         if mode.scale > 0.0:
-            dv = exchange.rates[j]
+            dv = exchange.joint_delta_qd[j]
             joint_q[scene.joint_q_start[j]] += dt * dv
             joint_qd[scene.joint_qd_start[j]] += dv
             recoil += wp.spatial_vector(mode.translation * dv, mode.rotation * dv)
@@ -657,18 +676,17 @@ def transfer(
         offset = wp.transform_get_translation(q[base]) - robot.center
         dv_base = robot.inverse_mass * exchange.impulse[w, 0] - wp.spatial_top(total)
         spin = robot.inverse_inertia * exchange.impulse[w, 1] - wp.spatial_bottom(total)
-        delta = _rotation(dt * spin)
+        delta = wp.quat_from_axis_angle(wp.normalize(spin), dt * wp.length(spin))
         pos = robot.center + dt * dv_base + wp.quat_rotate(delta, offset)
         rot = wp.normalize(delta * wp.transform_get_rotation(q[base]))
         arm = wp.quat_rotate(delta, wp.transform_point(q[base], scene.body_com[base]) - robot.center)
         linear = robot.velocity + dv_base + wp.quat_rotate(delta, wp.spatial_top(qd[base]) - robot.velocity)
         angular = spin + wp.quat_rotate(delta, wp.spatial_bottom(qd[base]))
         _write_root(scene, root, wp.transform(pos, rot), linear + wp.cross(spin, arm), angular, joint_q, joint_qd)
-        exchange.changed[scene.joint_articulation[root]] = True
 
 
 @wp.kernel(enable_backward=False)
-def finish(
+def correct_momentum(
     scene: Scene,
     exchange: Exchange,
     dt: float,
@@ -680,24 +698,29 @@ def finish(
     """Enforce robot momentum after finite joint rotations. Only the robot can move in this pass."""
     w, lane = wp.tid()
     root = scene.robot_joint[w]
-    if not exchange.changed[scene.joint_articulation[root]]:
+    if exchange.hit[w] != _IMPACT:
         return
     robot = exchange.robots[w]
     actual = _composite(scene, w, lane, q, qd)
-    body = scene.joint_child[scene.free_joint[w]]
     shift = robot.center + robot.inverse_mass * (dt * exchange.impulse[w, 0]) - actual.center
-    # Project remaining gaps on the ground and the object together. Normalize parallel
+    # Project remaining gaps against static geometry and free bodies together. Normalize parallel
     # constraints and limit the displacement when opposing normals nearly cancel.
     fix = wp.vec3()
-    for _ in range(3):
+    for iteration in range(3):
         i = exchange.heads[w, lane]
         total = wp.vec3()
         work = float(0.0)
         while i >= 0:
             row = exchange.witnesses[i]
-            n, distance = _gap(scene, row, q[body], q)
-            depth = wp.max(0.0, wp.dot(n, shift + fix) - distance)
-            total += depth * n
+            if iteration == 0:
+                # Only the base translation changes during projection. Reuse each world-space
+                # support plane instead of scanning the same convex hull three times.
+                n, distance = _gap(scene, row, q)
+                row.normal = n
+                row.distance = distance
+                exchange.witnesses[i] = row
+            depth = wp.max(0.0, wp.dot(row.normal, shift + fix) - row.distance)
+            total += depth * row.normal
             work += depth * depth
             i = row.previous
         total = wp.tile_sum(wp.tile(total, preserve_type=True))[0]
