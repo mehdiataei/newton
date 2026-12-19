@@ -26,6 +26,7 @@ from newton.solvers import (
     SolverXPBD,
 )
 from newton.solvers.experimental.coupled import (
+    FloatingBaseCoupling,
     ModelView,
     SolverCoupled,
     SolverCoupledProxy,
@@ -3267,6 +3268,196 @@ add_function_test(
     "test_coupled_model_omits_rod_with_replaced_joint",
     test_coupled_model_omits_rod_with_replaced_joint,
     devices=get_test_devices(),
+)
+
+
+class TestFloatingBaseCoupling(unittest.TestCase):
+    """Test the impulse exchange independently of the predictor."""
+
+    @requires(*MUJOCO_MODULES)
+    def test_layout(self):
+        model = _floating_base_scene("cpu")
+        coupling = FloatingBaseCoupling()
+        with self.assertRaisesRegex(ValueError, "root joint index per world"):
+            coupling.bind(model, wp.array([1], dtype=int, device="cpu"))
+        with self.assertRaisesRegex(ValueError, "floating-base articulation"):
+            coupling.bind(model, wp.array([1, 4, 8], dtype=int, device="cpu"))
+        mass = model.body_mass.numpy().copy()
+        mass[0] *= 2.0
+        model.body_mass.assign(mass)
+        with self.assertRaisesRegex(ValueError, "uniform free body mass"):
+            coupling.bind(model, wp.array([1, 4, 7], dtype=int, device="cpu"))
+
+
+def _floating_base_scene(device):
+    template = newton.ModelBuilder()
+    obj = template.add_body(xform=wp.transform((0.6, 0.0, 1.0), wp.quat_identity()))
+    template.add_shape_box(obj, hx=0.1, hy=0.1, hz=0.1, cfg=template.ShapeConfig(gap=0.08))
+    base = template.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+    tip = template.add_link()
+    template.add_shape_sphere(base, radius=0.15)
+    template.add_shape_sphere(tip, radius=0.05, xform=wp.transform((0.0, 0.2, 0.0), wp.quat_identity()))
+    root = template.add_joint_free(base)
+    hinge = template.add_joint_revolute(
+        base, tip, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.2, 0.0), wp.quat_identity())
+    )
+    template.add_articulation([root, hinge])
+    builder = newton.ModelBuilder()
+    builder.replicate(template, 3)
+    builder.add_ground_plane()
+    return builder.finalize(device=device)
+
+
+@requires(*MUJOCO_MODULES)
+def test_floating_base_exchange(test, device):
+    """Exchange momentum on the struck branch, leave misses unchanged and support a resting box."""
+    model = _floating_base_scene(device)
+    roots = wp.array([1, 4, 7], dtype=int, device=device)
+    step = FloatingBaseCoupling(nconmax=16).bind(model, roots)
+    pipeline = newton.CollisionPipeline(model, speculative_contact_gap_max=0.08)
+    contacts = pipeline.contacts()
+    forces = wp.zeros(contacts.rigid_contact_max, dtype=wp.spatial_vector, device=device)
+    state = model.state()
+    dt = 0.02
+    mass = model.body_mass.numpy().reshape(3, -1)
+    inertia = model.body_inertia.numpy().reshape(3, -1, 3, 3)
+    com = model.body_com.numpy().reshape(3, -1, 3)
+    with test.assertRaisesRegex(RuntimeError, "prepare"):
+        step.advance(state)
+    # Alternate the world that gets hit. The previous solve must not affect the next episode.
+    for hit in (0, 1, 0):
+        miss = 1 - hit
+        q = model.joint_q.numpy().copy().reshape(3, -1)
+        v = model.joint_qd.numpy().copy().reshape(3, -1)
+        q[hit, :3] = (0.166, 0.4, 1.0)
+        q[miss, :3] = q[hit, :3]
+        v[hit, 0] = -2.0
+        # This witness is inside the detection range but cannot close the gap in one frame.
+        v[miss, 0] = -0.25
+        q[2, 2] = 0.1
+        state.joint_q.assign(q.ravel())
+        state.joint_qd.assign(v.ravel())
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline.collide(state, contacts, dt=dt)
+        step.prepare(state, contacts, dt, contact_f=forces)
+        step.advance(state)
+        poses = state.joint_q.numpy().reshape(3, -1)
+        velocities = state.body_qd.numpy().reshape(3, -1, 6)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        bodies = model.shape_body.numpy()
+        a = bodies[contacts.rigid_contact_shape0.numpy()[:count]]
+        b = bodies[contacts.rigid_contact_shape1.numpy()[:count]]
+        sign = (a == 3 * hit).astype(float) - (b == 3 * hit)
+        impulse = dt * (sign @ forces.numpy()[:count, :3])
+        test.assertGreater(impulse[0], 0.1)
+        robot = mass[hit, 1:] @ velocities[hit, 1:, :3]
+        box = mass[hit, 0] * (velocities[hit, 0, :3] - [-2.0, 0.0, -9.81 * dt])
+        np.testing.assert_allclose(robot, -impulse, atol=1.0e-4)
+        np.testing.assert_allclose(box, impulse, atol=1.0e-4)
+        test.assertGreater(abs(poses[hit, -1]), 1.0e-4)
+        np.testing.assert_array_equal(poses[miss, 7:], q[miss, 7:])
+        np.testing.assert_allclose(velocities[miss, 0, :3], [-0.25, 0.0, -9.81 * dt], atol=1.0e-6)
+        test.assertAlmostEqual(poses[2, 2], 0.1, places=4)
+        np.testing.assert_allclose(velocities[2, 0], 0.0, atol=0.003)
+
+        # The internal off-center impulse must cancel about the world origin as well.
+        angular = np.zeros(3)
+        for i, pose in enumerate(state.body_q.numpy().reshape(3, -1, 7)[hit]):
+            rotation = np.array(wp.quat_to_matrix(wp.quat(*pose[3:]))).reshape(3, 3)
+            center = pose[:3] + rotation @ com[hit, i]
+            angular += np.cross(center, mass[hit, i] * velocities[hit, i, :3])
+            angular += rotation @ inertia[hit, i] @ rotation.T @ velocities[hit, i, 3:]
+        expected = np.cross(q[hit, :3], mass[hit, 0] * np.array([-2.0, 0.0, -9.81 * dt]))
+        np.testing.assert_allclose(angular, expected, atol=1.0e-4)
+
+
+add_function_test(
+    TestFloatingBaseCoupling, "test_floating_base_exchange", test_floating_base_exchange, devices=get_test_devices()
+)
+
+
+@requires(*MUJOCO_MODULES)
+def test_landing_friction(test, device):
+    """The box that lands this frame should slow down. A nearby airborne box must slide freely."""
+    model = _floating_base_scene(device)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    state = model.state()
+    q = model.joint_q.numpy().copy().reshape(3, -1)
+    q[:, 2] = (0.101, 0.11, 0.101)
+    v = model.joint_qd.numpy().copy().reshape(3, -1)
+    v[:, 0] = 0.05
+    v[2, 2] = 0.5  # The third box is moving away from the floor.
+    roots = wp.array([1, 4, 7], dtype=int, device=device)
+    for cone in ("elliptic", "pyramidal"):
+        state.joint_q.assign(q.ravel())
+        state.joint_qd.assign(v.ravel())
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        pipeline.collide(state, contacts, dt=0.02)
+        step = FloatingBaseCoupling(nconmax=16, friction_cone=cone).bind(model, roots)
+        step.prepare(state, contacts, 0.02)
+        step.advance(state)
+        velocity = state.body_qd.numpy()[::3, :3]
+        test.assertLess(abs(velocity[0, 0]), 0.04)
+        np.testing.assert_allclose(velocity[1:], v[1:, :3] - [0.0, 0.0, 9.81 * 0.02], atol=1.0e-5)
+
+
+add_function_test(TestFloatingBaseCoupling, "test_landing_friction", test_landing_friction, devices=get_test_devices())
+
+
+@requires(*MUJOCO_MODULES)
+def test_predicted_contact_speed(test, device):
+    """Use a moving prediction and verify that repeated contact samples share the same mass."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for count in (1, 3):
+        world = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        base = world.add_body()
+        world.add_shape_sphere(base, radius=0.1)
+        for _ in range(count - 1):
+            world.add_shape_sphere(base, radius=0.1, cfg=world.ShapeConfig(density=0.0))
+        box = world.add_body(xform=wp.transform((0.21, 0.0, 0.0), wp.quat_identity()))
+        world.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=world.ShapeConfig(gap=0.04))
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+    dt = 0.02
+    step = FloatingBaseCoupling(nconmax=8).bind(model, wp.array([0, 2], dtype=int, device=device))
+    step.prepare(state, contacts, dt)
+    # Both bodies start at rest. Only the predicted pose supplies the closing speed.
+    q = model.joint_q.numpy().copy().reshape(2, -1)
+    q[:, 0] += 1.5 * dt
+    state.joint_q.assign(q.ravel())
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    step.advance(state)
+    robot_mass, box_mass = model.body_mass.numpy()[:2]
+    expected = (1.5 - 0.01 / dt) * robot_mass / (robot_mass + box_mass)
+    # Allow for MuJoCo's small contact regularization.
+    np.testing.assert_allclose(state.body_qd.numpy()[1::2, 0], expected, atol=0.005)
+
+    # Reverse the situation. Incoming velocity would close the gap, but the prediction
+    # turns sideways before touching. Tangential motion must not drag the box along.
+    v = model.joint_qd.numpy().copy().reshape(2, -1)
+    v[:, 0] = 1.0
+    state.joint_q.assign(model.joint_q)
+    state.joint_qd.assign(v.ravel())
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    pipeline.collide(state, contacts)
+    step.prepare(state, contacts, dt)
+    q = model.joint_q.numpy().copy().reshape(2, -1)
+    q[:, 1] += dt
+    state.joint_q.assign(q.ravel())
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    step.advance(state)
+    np.testing.assert_allclose(state.body_qd.numpy()[1::2], 0.0, atol=1.0e-6)
+
+
+add_function_test(
+    TestFloatingBaseCoupling, "test_predicted_contact_speed", test_predicted_contact_speed, devices=get_test_devices()
 )
 
 
